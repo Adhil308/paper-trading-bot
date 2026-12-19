@@ -1,0 +1,5 @@
+# Python >= 3.10, Linux (db.py uses fcntl). SQLite >= 3.24.
+pydantic>=2.7,<3
+requests>=2.32,<3
+pandas>=2.2,<3
+exchange-calendars>=4.5,<5
