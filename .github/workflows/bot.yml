@@ -1,0 +1,151 @@
+name: bot
+
+on:
+  schedule:
+    - cron: "7,37 * * * *"     # every 30 min, off the busy top of the hour
+    - cron: "0 18 * * *"       # 22:00 Asia/Dubai briefing run
+  workflow_dispatch:
+    inputs:
+      init_state:
+        description: "Create a NEW paper portfolio (first run only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bot-state
+  cancel-in-progress: false
+
+jobs:
+  run:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      ZBOT_MODE: paper
+      ZBOT_DB_PATH: data/zbot.db
+      ZBOT_TZ: Asia/Dubai
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        id: deps
+        run: pip install -r requirements.txt
+
+      - name: Restore state
+        id: restore
+        env:
+          KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+          INIT: ${{ inputs.init_state }}
+        run: |
+          set -euo pipefail
+          if [ "${#KEY}" -lt 32 ]; then
+            echo "::error::STATE_ENCRYPTION_KEY is missing or shorter than 32"; exit 1
+          fi
+          mkdir -p data
+          rc=0
+          git ls-remote --exit-code origin refs/heads/state >/dev/null || rc=$?
+          if [ "$rc" = "0" ]; then
+            git fetch --depth=1 origin state
+            git show FETCH_HEAD:zbot.db.gpg > "$RUNNER_TEMP/previous.gpg"
+            printf '%s' "$KEY" | gpg --batch --quiet --pinentry-mode loopback \
+              --passphrase-fd 0 -o data/zbot.db -d "$RUNNER_TEMP/previous.gpg"
+          elif [ "$rc" = "2" ] && [ "$INIT" = "true" ]; then
+            echo "Creating a new paper portfolio"
+          else
+            echo "::error::No state (git exit $rc). First run: tick init_state."; exit 1
+          fi
+
+      - name: Telegram commands
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
+        timeout-minutes: 3
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -m zbot.telegram_bot
+
+      - name: Cycle
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
+        timeout-minutes: 6
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: python -m zbot.cycle
+
+      - name: Forecast
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
+        timeout-minutes: 3
+        run: python -m zbot.forecast
+
+      - name: Briefing
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
+        timeout-minutes: 3
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -m zbot.briefing
+
+      - name: Rotation
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
+        timeout-minutes: 3
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
+        run: python -m zbot.rotation
+
+      - name: Save state
+        if: ${{ always() && steps.restore.outcome == 'success' }}
+        env:
+          KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
+        run: |
+          set -euo pipefail
+          [ -f data/zbot.db ] || exit 0
+          python - <<'PY'
+          import sqlite3
+          conn = sqlite3.connect("data/zbot.db")
+          conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+          assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+          conn.close()
+          PY
+          printf '%s' "$KEY" | gpg --batch --quiet --yes --pinentry-mode loopback \
+            --passphrase-fd 0 --symmetric --cipher-algo AES256 \
+            -o "$RUNNER_TEMP/zbot.db.gpg" data/zbot.db
+          # One parentless commit: current state plus the previous one as backup.
+          export GIT_INDEX_FILE="$RUNNER_TEMP/state.index"
+          add() {
+            git update-index --add --cacheinfo "100644,$(git hash-object -w "$1"),$2"
+          }
+          add "$RUNNER_TEMP/zbot.db.gpg" zbot.db.gpg
+          if [ -f "$RUNNER_TEMP/previous.gpg" ]; then
+            add "$RUNNER_TEMP/previous.gpg" zbot.db.prev.gpg
+          fi
+          commit=$(git -c user.name=zbot -c user.email=zbot@users.noreply.github.com \
+            commit-tree "$(git write-tree)" -m "state $(date -u +%FT%TZ)")
+          for attempt in 1 2 3; do
+            git push --force origin "$commit:refs/heads/state" && exit 0
+            sleep $((attempt * 10))
+          done
+          echo "::error::state push failed"; exit 1
+
+      - name: Keepalive
+        if: ${{ always() && github.event_name == 'schedule' }}
+        continue-on-error: true
+        run: |
+          age=$(( ($(date +%s) - $(git log -1 --format=%ct)) / 86400 ))
+          if [ "$age" -ge 45 ]; then
+            git -c user.name=zbot -c user.email=zbot@users.noreply.github.com \
+              commit --allow-empty -m "keepalive"
+            git push origin HEAD:main
+          fi
