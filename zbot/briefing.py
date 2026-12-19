@@ -1,0 +1,164 @@
+"""Daily 22:00 (ZBOT_TZ) briefing. Run after each cycle: python -m zbot.briefing
+Parts are frozen in the DB and each is sent at most once."""
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+from . import config, db, health, portfolio, risk
+from .forecast import SOURCE, get_kv, set_kv, source_weight
+
+UTC = timezone.utc
+CATCH_UP_H = 8          # ASSUMPTION: GitHub cron can be late
+PART_LIMIT = 3900       # Telegram allows 4096
+
+
+def marks(conn) -> dict[str, float]:
+    return {name[5:]: float(value) for name, value in conn.execute(
+        "SELECT component, detail FROM heartbeat WHERE component LIKE 'mark:%'")}
+
+
+def split(lines: list[str]) -> list[str]:
+    parts, current = [], ""
+    for line in lines:
+        line = line[:PART_LIMIT]
+        if current and len(current) + len(line) + 1 > PART_LIMIT:
+            parts.append(current)
+            current = ""
+        current = f"{current}\n{line}" if current else line
+    return parts + [current] if current else parts
+
+
+def asset_totals(summary: dict) -> dict[str, float]:
+    return {a: v["realised"] + v["unrealised"] for a, v in summary["assets"].items()}
+
+
+def status_lines(conn, now: datetime) -> list[str]:
+    positions, prices = risk.open_positions(conn), marks(conn)
+    equity = risk.current_equity(conn, positions, prices)
+    lines = [f"Portfolio: ${equity:,.2f} "
+             f"({equity - config.STARTING_EQUITY_USD:+,.2f} since start)",
+             "", "Open positions:"]
+    for p in positions:
+        mark = prices.get(p.asset, p.entry_price)
+        lines.append(
+            f"{'TEST ' if p.is_test_trade else ''}{p.side} {p.asset} "
+            f"${p.size_usd:.0f} @ {p.entry_price:.5g}, now {mark:.5g}, stop "
+            f"{p.stop_loss:.5g}, target {p.take_profit:.5g}, "
+            f"P&L ${risk.unrealised_usd(p, mark):+.2f}")
+    if not positions:
+        lines.append("none")
+    halts = conn.execute(
+        "SELECT code, asset, ends_at FROM halts WHERE cleared_at IS NULL AND "
+        "(ends_at IS NULL OR ends_at > ?)", (now.strftime(risk.FMT),)).fetchall()
+    for code, asset, ends in halts:
+        lines.append(f"Halt: {code} {asset} until {ends or '/resume'}".replace("  ", " "))
+    last = health.last_success(conn)
+    age = f"{int((now - last).total_seconds() // 60)} min ago" if last else "never"
+    lines.append(f"Health: last good cycle {age}, "
+                 f"{len(health.failure_streak(conn))} failed in a row")
+    return lines
+
+
+def compose(conn, now: datetime, since: datetime,
+            baseline: dict[str, float] | None) -> list[str]:
+    prices = marks(conn)
+    summary = portfolio.pnl_summary(conn, prices)
+    totals = asset_totals(summary)
+    lines = [f"PAPER briefing {now:%Y-%m-%d %H:%M} UTC", ""]
+    lines += status_lines(conn, now)
+
+    lines += ["", f"Strategy P&L total: ${summary['total']:+.2f} "
+                  f"(TEST, excluded: ${summary['test_total']:+.2f})"]
+    lines += [f"{a}: ${totals[a]:+.2f} ({v['trades']} closed)"
+              for a, v in summary["assets"].items()]
+    change = {a: totals[a] - (baseline or {}).get(a, 0.0) for a in totals}
+    label = "today" if baseline is not None else "since start"
+    if any(abs(v) >= 0.005 for v in change.values()):
+        best, worst = max(change, key=change.get), min(change, key=change.get)
+        lines.append(f"Best {label}: {best} ${change[best]:+.2f}. "
+                     f"Worst: {worst} ${change[worst]:+.2f}")
+    else:
+        lines.append(f"Best/worst {label}: no P&L change")
+
+    lines += ["", "Decisions (last 24h):"]
+    stamp = since.strftime(risk.FMT)
+    for asset in config.ASSETS:
+        rows = conn.execute(
+            "SELECT action, reason, next_trigger FROM decisions WHERE asset = ? "
+            "AND created_at >= ? ORDER BY id", (asset, stamp)).fetchall()
+        if not rows:
+            lines.append(f"{asset}: none")
+            continue
+        seen: dict[str, int] = {}
+        for action, reason, _ in rows:
+            if action in ("BUY", "SELL", "VETO"):
+                key = f"{action}: {reason}"
+                seen[key] = seen.pop(key, 0) + 1     # keep most recent last
+        lines.append(f"{asset} ({len(rows)} checks), latest "
+                     f"{rows[-1][0]}: {rows[-1][1]}")
+        lines += [f"  {key} x{n}" for key, n in list(seen.items())[-4:]]
+        lines.append(f"  next: {rows[-1][2] or '-'}")
+
+    lines += ["", f"Forecast vs actual (cone weight "
+                  f"{source_weight(conn, SOURCE, persist=False):g}):"]
+    for asset in config.ASSETS:
+        done = conn.execute(
+            "SELECT id, forecast_date, outcome FROM forecasts WHERE asset = ? AND "
+            "outcome IS NOT NULL ORDER BY forecast_date DESC LIMIT 1", (asset,)).fetchone()
+        live = conn.execute(
+            "SELECT low, high FROM forecasts WHERE asset = ? AND outcome IS NULL "
+            "ORDER BY forecast_date DESC LIMIT 1", (asset,)).fetchone()
+        text = f"{asset}: "
+        if done:
+            low, high = get_kv(conn, f"forecast_raw:{done[0]}", [0, 0])
+            actual = get_kv(conn, f"forecast_actual:{done[0]}", {}).get("actual", 0)
+            text += f"{done[1]} {low:.5g}-{high:.5g}, actual {actual:.5g} {done[2]}; "
+        text += f"live {live[0]:.5g}-{live[1]:.5g}" if live else "no live cone"
+        lines.append(text)
+    return split(lines)
+
+
+def due_date(now: datetime, tz: str) -> str | None:
+    local = now.astimezone(ZoneInfo(tz))
+    boundary = local.replace(hour=config.BRIEFING_HOUR, minute=config.BRIEFING_MINUTE,
+                             second=0, microsecond=0)
+    if local < boundary:
+        boundary -= timedelta(days=1)
+    late = local - boundary
+    return boundary.date().isoformat() if late <= timedelta(hours=CATCH_UP_H) else None
+
+
+def run(settings: config.Settings, now: datetime | None = None, send=None) -> bool:
+    now = now or datetime.now(UTC)
+    path = settings.db_path
+    db.migrate(path)
+    send = send or health.telegram_sender(settings)
+    day = due_date(now, settings.tz)
+    if day is None or send is None:
+        return False
+    with db.writer(path) as conn:
+        frozen = get_kv(conn, "briefing:frozen", {})
+        if frozen.get("date") != day:
+            parts = compose(conn, now, now - timedelta(hours=24),
+                            get_kv(conn, "briefing:baseline"))
+            frozen = {"date": day, "parts": parts}
+            set_kv(conn, "briefing:frozen", frozen)
+            set_kv(conn, "briefing:baseline",
+                   asset_totals(portfolio.pnl_summary(conn, marks(conn))))
+    sent = [health.notify(path, f"briefing:{day}:{n}", "BRIEFING", part, send)
+            for n, part in enumerate(frozen["parts"])]
+    return any(sent)
+
+
+if __name__ == "__main__":
+    from .cycle import checkpoint
+
+    logging.basicConfig(level=logging.INFO)
+    loaded = config.load_settings()
+    try:
+        run(loaded)
+    finally:
+        checkpoint(loaded.db_path)
