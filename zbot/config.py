@@ -55,6 +55,17 @@ TEST_TRADE_MAX_SIZE_PCT = 10.0
 TEST_TRADE_MIN_CONFIDENCE = 70  # strictly greater than; confidence is 0..100
 TEST_TRADE_LIMIT = 1
 
+# --- Activity: tiered size, shadow near-misses, exploration ---------------
+# Added 2026-12-26 after a 7-day test with zero trades: the gates were never
+# the problem on their own, but nothing was learned from near-misses and no
+# controlled activity existed to judge the strategy by.
+FULL_SIZE_SCORE = 75            # score >= this: full size; 65..74: half size
+SHADOW_MIN_SCORE = 55           # near-miss shadow tracking floor
+EXPLORE_IDLE_HOURS = 72         # no entry for this long => exploration armed
+EXPLORE_MIN_SCORE = 55          # still needs regime/EMA/ATR/sentiment gates
+EXPLORE_SIZE_FACTOR = 0.25      # quarter of the normal risk-based size
+EXPLORE_MAX_PER_DAY = 1
+
 VETO_CODES = (
     "STALE_DATA", "MISSING_FIELD", "ABNORMAL_RANGE", "LLM_INVALID",
     "EVENT_RISK", "EXPOSURE_CAP", "POSITION_CAP", "DAILY_HALT",

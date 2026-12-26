@@ -7,14 +7,15 @@ from __future__ import annotations
 import logging
 import signal
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config, db, health, portfolio, risk, scoring, strategy
 from .data_sources import MarketData
 from .models import Decision
+from .news_provider import RssHeadlineProvider
 from .sentiment import (HeadlineProvider, LLMScorer, NetSentiment, NewsBatch,
-                        NullHeadlineProvider, net_sentiment)
+                        net_sentiment)
 
 log = logging.getLogger("zbot.cycle")
 UTC = timezone.utc
@@ -76,24 +77,91 @@ def _failed_asset(snap, now: datetime) -> strategy.Outcome:
         is_test_trade=False))
 
 
-def _evaluate(snapshots, news, sentiments, forecasts, state, now):
+def _evaluate(snapshots, news, sentiments, forecasts, state, now, activity=None):
     """Returns (outcomes, failed assets). One bad asset cannot sink the rest."""
     try:
         return strategy.evaluate_cycle(snapshots, news, sentiments, forecasts,
-                                       state, now), []
+                                       state, now, activity), []
     except Exception:
         log.exception("evaluation failed; isolating")
     good, failed = {}, []
     for asset, snap in snapshots.items():
         try:
             strategy.evaluate_cycle({asset: snap}, news, sentiments, forecasts,
-                                    state, now)
+                                    state, now, activity)
             good[asset] = snap
         except Exception:
             log.exception("evaluation failed for %s", asset)
             failed.append(asset)
-    outcomes = strategy.evaluate_cycle(good, news, sentiments, forecasts, state, now)
+    outcomes = strategy.evaluate_cycle(good, news, sentiments, forecasts,
+                                       state, now, activity)
     return outcomes + [_failed_asset(snapshots[a], now) for a in failed], failed
+
+
+def _activity(conn, now: datetime) -> strategy.ActivityState:
+    """Idle time since the last entry (or the first cycle, if none ever)
+    and today's exploration count, for the exploration floor."""
+    row = conn.execute("SELECT MAX(opened_at) FROM positions").fetchone()
+    stamp = row[0] if row else None
+    if not stamp:
+        row = conn.execute("SELECT MIN(started_at) FROM cycles").fetchone()
+        stamp = row[0] if row else None
+    idle_h = 0.0
+    if stamp:
+        since = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        idle_h = max(0.0, (now - since).total_seconds() / 3600)
+    explored = conn.execute(
+        "SELECT COUNT(*) FROM decisions WHERE reason LIKE 'EXPLORE%' "
+        "AND action IN ('BUY','SELL') AND substr(created_at, 1, 10) = ?",
+        (now.strftime("%Y-%m-%d"),)).fetchone()[0]
+    return strategy.ActivityState(idle_hours=idle_h, explored_today=explored)
+
+
+def _update_shadows(conn, snapshots, now: datetime) -> None:
+    """Resolve open shadow near-misses against current prices (stop, target
+    or the same 10-day limit as real trades). Learning signal only."""
+    for row in conn.execute(
+            "SELECT * FROM shadow_trades WHERE status = 'OPEN'").fetchall():
+        snap = snapshots.get(row["asset"])
+        if snap is None or snap.price is None:
+            continue
+        d = 1 if row["side"] == "LONG" else -1
+        price, exit_price, why = snap.price, None, ""
+        if d * (price - row["stop_loss"]) <= 0:
+            exit_price, why = row["stop_loss"], "STOP"
+        elif d * (price - row["take_profit"]) >= 0:
+            exit_price, why = row["take_profit"], "TARGET"
+        else:
+            opened = datetime.fromisoformat(
+                row["opened_at"].replace("Z", "+00:00"))
+            if now - opened >= timedelta(days=config.MAX_HOLD_DAYS):
+                exit_price, why = price, "TIME"
+        if why:
+            risk_dist = abs(row["entry_price"] - row["stop_loss"])
+            r_mult = (d * (exit_price - row["entry_price"]) / risk_dist
+                      if risk_dist else 0.0)
+            conn.execute(
+                "UPDATE shadow_trades SET status = 'CLOSED', closed_at = ?, "
+                "exit_price = ?, exit_reason = ?, r_multiple = ? WHERE id = ?",
+                (now.strftime(risk.FMT), exit_price, why,
+                 round(r_mult, 3), row["id"]))
+
+
+
+def _record_shadows(conn, outcomes, now: datetime) -> None:
+    """One open shadow per asset (unique index enforces it too)."""
+    for outcome in outcomes:
+        if not outcome.shadow:
+            continue
+        d = outcome.decision
+        side = "SHORT" if "SHORT" in d.reason else "LONG"
+        conn.execute(
+            "INSERT OR IGNORE INTO shadow_trades (asset, side, opened_at, "
+            "entry_price, stop_loss, take_profit, score, gate_codes) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (d.asset.value, side, now.strftime(risk.FMT), d.entry_price,
+             d.stop_loss, d.take_profit, outcome.score,
+             ",".join(outcome.gate_codes)))
 
 
 def _last_seen(conn, asset: str, cycle_id: str) -> datetime | None:
@@ -110,7 +178,9 @@ def _trade(settings, cycle_id, now, snapshots, news, sentiments) -> str | None:
         marks = _marks(conn, snapshots)
         state = risk.refresh_state(conn, marks, now)
         forecasts = {a: scoring.load_forecast(conn, a, now) for a in snapshots}
-        outcomes, failed = _evaluate(snapshots, news, sentiments, forecasts, state, now)
+        activity = _activity(conn, now)
+        outcomes, failed = _evaluate(snapshots, news, sentiments, forecasts,
+                                     state, now, activity)
         positions = {p.id: p for p in state.positions}
         for i, outcome in enumerate(outcomes):
             pos = positions.get(outcome.position_id)
@@ -129,6 +199,8 @@ def _trade(settings, cycle_id, now, snapshots, news, sentiments) -> str | None:
                 failed.append(asset)
             conn.execute("RELEASE asset_fill")
 
+        _update_shadows(conn, snapshots, now)
+        _record_shadows(conn, outcomes, now)
         risk.refresh_state(conn, marks, now)   # halts from this cycle's closes
         _save_cache(conn, settings.db_path)
         open_assets = [s for s in snapshots.values() if s.market_open]
@@ -199,8 +271,11 @@ def run_cycle(settings: config.Settings, now: datetime | None = None,
         try:
             _restore_cache(path)
             snapshots = (market or MarketData(settings)).fetch_all(now)
+            # Real headlines by default (free RSS + GDELT, no keys). Tests
+            # inject their own provider; a news outage degrades inside the
+            # scorer to news UNKNOWN, never a crashed cycle.
             news: NewsBatch = (scorer or LLMScorer(settings)).score(
-                provider or NullHeadlineProvider(), now)
+                provider or RssHeadlineProvider(), now)
             sentiments = {}
             for asset, snap in snapshots.items():
                 try:

@@ -12,7 +12,7 @@ from typing import Iterator, Mapping
 
 ROOT = Path(__file__).resolve().parent.parent
 # Append (version, file) pairs here; never edit an applied migration.
-MIGRATIONS = ((1, ROOT / "schema.sql"),)
+MIGRATIONS = ((1, ROOT / "schema.sql"), (2, ROOT / "schema2.sql"))
 
 DECISION_COLUMNS = (
     "asset", "action", "side", "reason", "entry_price", "stop_loss",

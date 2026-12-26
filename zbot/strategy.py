@@ -19,6 +19,14 @@ DATA_CODES = ("STALE_DATA", "MISSING_FIELD", "ABNORMAL_RANGE")
 
 
 @dataclass(frozen=True)
+class ActivityState:
+    """How long since the last entry, and today's exploration count.
+    Supplied by the caller from the DB; defaults keep exploration disarmed."""
+    idle_hours: float = 0.0
+    explored_today: int = 0
+
+
+@dataclass(frozen=True)
 class Outcome:
     decision: Decision
     score: float = 0.0
@@ -28,6 +36,19 @@ class Outcome:
     exit_price: float | None = None    # set only when closing
     exit_reason: str = ""              # STOP|TARGET|EMA50|TIME
     stopped_out: bool = False          # caller: risk.record_stop_out
+    gate_codes: tuple[str, ...] = ()   # failed entry gates, machine-readable
+    near_miss: bool = False
+    shadow: bool = False               # caller: record a shadow trade
+
+
+# Failed-gate labels (human, in the reason text) paired with stable codes
+# (machine, for briefing counts). Order is the gate order in _candidate.
+GATE_CODES = ("REGIME", "EMA_TREND", "NO_TRIGGER", "ATR_BAND",
+              "SENTIMENT_GATE", "SCORE_BELOW_THRESHOLD")
+# Exploration may waive only these two gates; regime, trend, ATR and
+# sentiment must still pass, so it can never trade against the daily trend
+# or into hostile news.
+EXPLORE_WAIVABLE = frozenset({"NO_TRIGGER", "SCORE_BELOW_THRESHOLD"})
 
 
 @dataclass(frozen=True)
@@ -37,7 +58,8 @@ class _Candidate:
     features: scoring.Features
     score: float
     trigger: str                       # "" = no signal
-    missing: tuple[str, ...]           # failed gates
+    missing: tuple[str, ...]           # failed gates, human labels
+    missing_codes: tuple[str, ...] = ()  # failed gates, GATE_CODES values
 
 
 def _decision(snap: Snapshot, sent: NetSentiment, action: str, reason: str,
@@ -84,15 +106,26 @@ def _candidate(asset: str, f: scoring.Features, sent: NetSentiment,
                                       direction).value
     trigger = _trigger(asset, f, direction)
     low, high = ATR_BANDS[asset]
-    missing = [label for ok, label in (
+    gates = (
         (direction * (f.daily_close - f.daily_ema50) > 0, "daily regime"),
         (direction * (f.ema20 - f.ema50) > 0, "4h EMA20/50"),
         (bool(trigger), "breakout/pullback"),
         (low <= f.atr_pct <= high, "ATR band"),
         (direction * sent.value >= config.MIN_NET_SENTIMENT, "sentiment"),
-        (score >= config.MIN_OPPORTUNITY_SCORE, f"score {score:.0f}<65"),
-    ) if not ok]
-    return _Candidate(asset, direction, f, score, trigger, tuple(missing))
+        (score >= config.MIN_OPPORTUNITY_SCORE,
+         f"score {score:.0f}<{config.MIN_OPPORTUNITY_SCORE}"),
+    )
+    missing = tuple(label for (ok, label) in gates if not ok)
+    codes = tuple(code for (ok, _), code in zip(gates, GATE_CODES) if not ok)
+    return _Candidate(asset, direction, f, score, trigger, missing, codes)
+
+
+def _near_miss(c: _Candidate) -> bool:
+    """Close enough to learn from: decent score, at most two gates short,
+    and never against the daily regime or outside the ATR band."""
+    return (c.score >= config.SHADOW_MIN_SCORE and len(c.missing) <= 2
+            and "REGIME" not in c.missing_codes
+            and "ATR_BAND" not in c.missing_codes)
 
 
 def _manage(snap: Snapshot, pos: risk.Position, sent: NetSentiment,
@@ -161,7 +194,8 @@ def _manage(snap: Snapshot, pos: risk.Position, sent: NetSentiment,
 def evaluate_cycle(snapshots: Mapping[str, Snapshot], news: NewsBatch,
                    sentiments: Mapping[str, NetSentiment],
                    forecasts: Mapping[str, scoring.Forecast | None],
-                   state: risk.PortfolioState, now: datetime) -> list[Outcome]:
+                   state: risk.PortfolioState, now: datetime,
+                   activity: ActivityState | None = None) -> list[Outcome]:
     """Exactly one outcome per asset. Flat assets are ranked by score and the
     best passing ones take the free slots (2 open at most)."""
     held = {p.asset: p for p in state.positions}
@@ -197,29 +231,62 @@ def evaluate_cycle(snapshots: Mapping[str, Snapshot], news: NewsBatch,
         candidates.append(min(options, key=lambda c: (len(c.missing), -c.score)))
 
     working = replace(state, positions=list(state.positions))
+    activity = activity or ActivityState()
+    explored = activity.explored_today
     for c in sorted(candidates, key=lambda c: -c.score):
-        outcomes.append(_enter(c, snapshots[c.asset], sentiments[c.asset], news,
-                               working, now))
+        outcome = _enter(c, snapshots[c.asset], sentiments[c.asset], news,
+                         working, now,
+                         replace(activity, explored_today=explored))
+        if outcome.decision.reason.startswith("EXPLORE"):
+            explored += 1
+        outcomes.append(outcome)
 
     # Rank all leaders by score (assets without a score rank last).
     ordered = sorted(outcomes, key=lambda o: -o.score)
     return [replace(o, rank=n) for n, o in enumerate(ordered, 1)]
 
 
+def _scaled(sizing: risk.Sizing, equity: float, factor: float) -> risk.Sizing:
+    """Tier/exploration size factor applied to the risk-based size."""
+    if factor >= 1.0:
+        return sizing
+    import math
+    size = math.floor(sizing.size_usd * factor)
+    if size < risk.MIN_ORDER_USD:
+        return risk.Sizing(veto_codes=("EXPOSURE_CAP",))
+    return risk.Sizing(float(size),
+                       math.floor(size / equity * 10_000) / 100,
+                       math.floor(sizing.risk_usd * factor * 100) / 100)
+
+
 def _enter(c: _Candidate, snap: Snapshot, sent: NetSentiment, news: NewsBatch,
-           state: risk.PortfolioState, now: datetime) -> Outcome:
+           state: risk.PortfolioState, now: datetime,
+           activity: ActivityState | None = None) -> Outcome:
     """Gate one flat asset. Accepted entries are added to `state` so that lower
     ranked candidates see the used slot and exposure."""
+    activity = activity or ActivityState()
     price, side = snap.price, "LONG" if c.direction > 0 else "SHORT"
     stop, target = _levels(price, c.features.atr14, c.direction)
     conf = scoring.confidence(c.score, llm_invalid=not news.known)
     levels = dict(entry_price=price, stop_loss=stop, take_profit=target,
                   confidence=conf, levels_are_hypothetical=True)
-    if c.missing:
+    near = _near_miss(c)
+    explore = bool(
+        c.missing and near
+        and set(c.missing_codes) <= EXPLORE_WAIVABLE
+        and c.score >= config.EXPLORE_MIN_SCORE
+        and activity.idle_hours >= config.EXPLORE_IDLE_HOURS
+        and activity.explored_today < config.EXPLORE_MAX_PER_DAY
+        and not state.positions          # clean read: nothing else open
+        and news.known and news.event_risk != "high")
+    if c.missing and not explore:
+        codes = ",".join(c.missing_codes)
         return Outcome(_decision(
-            snap, sent, "HOLD", f"No {side} entry: {', '.join(c.missing)}",
+            snap, sent, "HOLD",
+            f"No {side} entry [{codes}]: {', '.join(c.missing)}",
             next_trigger=f"next 4h close; need {', '.join(c.missing)}"[:200],
-            **levels), score=c.score)
+            **levels), score=c.score, gate_codes=c.missing_codes,
+            near_miss=near, shadow=near)
 
     codes = risk.entry_vetoes(c.asset, state)
     if not news.known:
@@ -228,6 +295,13 @@ def _enter(c: _Candidate, snap: Snapshot, sent: NetSentiment, news: NewsBatch,
         codes.append("EVENT_RISK")
     sizing = risk.position_size(c.asset, price, stop, state.equity,
                                 sum(p.size_usd for p in state.positions))
+    if explore:
+        factor, tier = config.EXPLORE_SIZE_FACTOR, "explore"
+    elif c.score >= config.FULL_SIZE_SCORE:
+        factor, tier = 1.0, "full"
+    else:
+        factor, tier = 0.5, "half"
+    sizing = _scaled(sizing, state.equity, factor)
     # With all slots used, zero headroom is expected; report POSITION_CAP only.
     codes += [v for v in sizing.veto_codes
               if not (v == "EXPOSURE_CAP" and "POSITION_CAP" in codes)]
@@ -235,16 +309,23 @@ def _enter(c: _Candidate, snap: Snapshot, sent: NetSentiment, news: NewsBatch,
         return Outcome(_decision(
             snap, sent, "VETO", f"{side} {c.trigger} blocked: {', '.join(codes)}",
             veto_codes=codes, next_trigger="when blocking condition clears",
-            **levels), score=c.score)
+            **levels), score=c.score, gate_codes=c.missing_codes,
+            near_miss=near)
 
     levels["levels_are_hypothetical"] = False
+    if explore:
+        reason = (f"EXPLORE {side} score {c.score:.0f} "
+                  f"(idle {activity.idle_hours:.0f}h, quarter size, "
+                  f"waived {','.join(c.missing_codes)})")
+    else:
+        reason = f"{side} {c.trigger}, score {c.score:.0f} ({tier} size)"
     decision = _decision(
-        snap, sent, "BUY" if c.direction > 0 else "SELL",
-        f"{side} {c.trigger}, score {c.score:.0f}", side=side,
+        snap, sent, "BUY" if c.direction > 0 else "SELL", reason, side=side,
         size_usd=sizing.size_usd, size_pct=sizing.size_pct,
         risk_usd=sizing.risk_usd,
         next_trigger="exit: stop, target, 4h EMA50 or 10 days", **levels)
     state.positions.append(risk.Position(
         0, c.asset, side, now, price, sizing.size_usd / price, sizing.size_usd,
         sizing.risk_usd, stop, stop, target, 0.0))
-    return Outcome(decision, score=c.score)
+    return Outcome(decision, score=c.score, gate_codes=c.missing_codes,
+                   near_miss=near)

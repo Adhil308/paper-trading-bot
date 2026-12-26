@@ -102,6 +102,50 @@ def compose(conn, now: datetime, since: datetime,
         lines += [f"  {key} x{n}" for key, n in list(seen.items())[-4:]]
         lines.append(f"  next: {rows[-1][2] or '-'}")
 
+    lines += ["", "Activity (last 24h):"]
+    entries = conn.execute(
+        "SELECT COUNT(*) FROM decisions WHERE created_at >= ? "
+        "AND ((action = 'BUY' AND side = 'LONG') "
+        "OR (action = 'SELL' AND side = 'SHORT'))", (stamp,)).fetchone()[0]
+    explores = conn.execute(
+        "SELECT COUNT(*) FROM decisions WHERE created_at >= ? "
+        "AND reason LIKE 'EXPLORE%'", (stamp,)).fetchone()[0]
+    lines.append(f"Entries: {entries} (exploration: {explores})")
+    blockers: dict[str, int] = {}
+    for (reason,) in conn.execute(
+            "SELECT reason FROM decisions WHERE created_at >= ? "
+            "AND action = 'HOLD' AND reason LIKE 'No % entry [%]%'", (stamp,)):
+        codes = reason.split("[", 1)[1].split("]", 1)[0]
+        for code in codes.split(","):
+            if code:
+                blockers[code] = blockers.get(code, 0) + 1
+    if blockers:
+        top = sorted(blockers.items(), key=lambda kv: -kv[1])[:4]
+        lines.append("Top entry blockers: "
+                     + ", ".join(f"{code} x{n}" for code, n in top))
+    else:
+        lines.append("Top entry blockers: none recorded")
+    unknown = conn.execute(
+        "SELECT COUNT(*) FROM decisions WHERE created_at >= ? "
+        "AND sentiment_explanation LIKE '%news UNKNOWN%'", (stamp,)).fetchone()[0]
+    total_decisions = conn.execute(
+        "SELECT COUNT(*) FROM decisions WHERE created_at >= ?",
+        (stamp,)).fetchone()[0]
+    lines.append(f"News: unknown in {unknown}/{total_decisions} checks")
+    has_shadow = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'shadow_trades'").fetchone()
+    if has_shadow:
+        open_n = conn.execute(
+            "SELECT COUNT(*) FROM shadow_trades WHERE status = 'OPEN'"
+        ).fetchone()[0]
+        closed = conn.execute(
+            "SELECT COUNT(*), COALESCE(AVG(r_multiple), 0) "
+            "FROM shadow_trades WHERE status = 'CLOSED'").fetchone()
+        lines.append(
+            f"Shadow near-misses: {open_n} open, {closed[0]} closed "
+            f"(avg {closed[1]:+.2f}R)")
+
     lines += ["", f"Forecast vs actual (cone weight "
                   f"{source_weight(conn, SOURCE, persist=False):g}):"]
     for asset in config.ASSETS:
