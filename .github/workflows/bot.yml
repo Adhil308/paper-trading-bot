@@ -2,7 +2,7 @@ name: bot
 
 on:
   schedule:
-    - cron: "7,37 * * * *"     # every 30 min, off the busy top of the hour
+    - cron: "7,22,37,52 * * * *"     # every 15 min, off the busy top of the hour
     - cron: "0 18 * * *"       # 22:00 Asia/Dubai briefing run
   workflow_dispatch:
     inputs:
