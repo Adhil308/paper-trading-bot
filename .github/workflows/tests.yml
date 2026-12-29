@@ -4,6 +4,7 @@ on:
   push:
     branches-ignore: [state]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
