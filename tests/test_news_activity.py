@@ -178,7 +178,7 @@ class ShadowPersistence(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_migration_2_idempotent(self):
-        self.assertEqual(db.migrate(self.path), 2)
+        self.assertEqual(db.migrate(self.path), 3)
         conn = db.connect(self.path, readonly=True)
         try:
             tables = {r[0] for r in conn.execute(

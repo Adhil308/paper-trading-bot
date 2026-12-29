@@ -66,22 +66,26 @@ class Idempotency(Base):
         self.assertTrue(self.run_once())
         self.assertEqual(self.count("positions"), 2)
 
-    def test_one_test_trade_in_its_own_ledger_then_disarmed(self):
+    def test_no_new_test_trade_tagging(self):
+        # Disabled 2026-12-29: qualifying entries count as strategy.
+        self.assertFalse(portfolio.TEST_TRADE_ARMED)
         self.run_once()
-        self.assertEqual(self.count("positions", "is_test_trade = 1"), 1)
+        self.assertEqual(self.count("positions", "is_test_trade = 1"), 0)
         with db.writer(self.settings.db_path) as conn:
             conn.execute("UPDATE positions SET opened_at = '2026-12-01T00:00:00Z'")
         self.run_once(NOW + timedelta(minutes=30))     # 10-day exit closes both
         self.assertEqual(self.count("trades"), 2)
-        self.assertEqual(self.count("ledger", "ledger = 'TEST'"), 1)
-        self.assertEqual(self.count("ledger", "ledger = 'STRATEGY' AND kind = 'PNL'"), 1)
-        self.assertEqual(self.count("strategy_trades"), 1)
+        self.assertEqual(self.count("ledger", "ledger = 'TEST'"), 0)
+        self.assertEqual(self.count("ledger", "ledger = 'STRATEGY' AND kind = 'PNL'"), 2)
+        self.assertEqual(self.count("strategy_trades"), 2)
         conn = db.connect(self.settings.db_path)
         self.addCleanup(conn.close)
         self.assertFalse(portfolio.test_armed(conn))
         summary = portfolio.pnl_summary(conn, {})
         self.assertLess(summary["total"], 0)           # costs only
-        self.assertLess(summary["test_total"], 0)
+        self.assertEqual(summary["test_total"], 0)
+        self.assertEqual(summary["strategy_equivalent_total"],
+                         summary["total"])
 
     def test_gap_through_stop_fills_at_session_open(self):
         self.run_once()

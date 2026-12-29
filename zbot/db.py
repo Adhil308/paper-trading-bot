@@ -12,7 +12,8 @@ from typing import Iterator, Mapping
 
 ROOT = Path(__file__).resolve().parent.parent
 # Append (version, file) pairs here; never edit an applied migration.
-MIGRATIONS = ((1, ROOT / "schema.sql"), (2, ROOT / "schema2.sql"))
+MIGRATIONS = ((1, ROOT / "schema.sql"), (2, ROOT / "schema2.sql"),
+              (3, ROOT / "schema3.sql"))
 
 DECISION_COLUMNS = (
     "asset", "action", "side", "reason", "entry_price", "stop_loss",
@@ -128,10 +129,12 @@ def heartbeat(conn: sqlite3.Connection, component: str, detail: str = "") -> Non
     )
 
 
-def insert_decision(conn: sqlite3.Connection, cycle_id: str, decision: Mapping) -> bool:
+def insert_decision(conn: sqlite3.Connection, cycle_id: str, decision: Mapping,
+                    score: float | None = None) -> bool:
     """Takes Decision.model_dump(mode='json'). False if (cycle_id, asset) exists."""
     row = {name: decision[name] for name in DECISION_COLUMNS}
     row["veto_codes"] = json.dumps(row["veto_codes"])
+    row["score"] = score
     row["cycle_id"] = cycle_id
     row["created_at"] = utcnow_iso()
     columns = ", ".join(row)

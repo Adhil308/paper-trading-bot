@@ -12,7 +12,10 @@ from .data_sources import Snapshot
 from .models import Decision
 from .strategy import Outcome
 
-TEST_TRADE_ARMED = True   # the first qualifying entry becomes the one TEST trade
+# Disabled 2026-12-29: the pipeline is proven (EURUSD score-82 entry), and
+# tagging hid real strategy activity from P&L. Existing TEST position stays
+# in its own ledger; briefing also shows strategy-equivalent P&L incl. it.
+TEST_TRADE_ARMED = False
 
 
 def test_armed(conn) -> bool:
@@ -124,7 +127,8 @@ def apply_outcome(conn, cycle_id: str, outcome: Outcome,
     """Record the decision and act on it. Nothing happens if (cycle_id, asset)
     was already recorded, so a re-run cannot trade twice."""
     decision = outcome.decision
-    if not db.insert_decision(conn, cycle_id, decision.model_dump(mode="json")):
+    if not db.insert_decision(conn, cycle_id, decision.model_dump(mode="json"),
+                              score=outcome.score or None):
         return False
     if decision.is_entry:
         row = conn.execute("SELECT id FROM decisions WHERE cycle_id = ? AND asset = ?",
@@ -155,4 +159,7 @@ def pnl_summary(conn, marks: dict[str, float]) -> dict:
         else:
             assets[p.asset]["unrealised"] += value
     total = sum(v["realised"] + v["unrealised"] for v in assets.values())
-    return {"assets": assets, "total": total, "test_total": test}
+    # Strategy-equivalent: what P&L would show if the one TEST trade (a real
+    # qualifying entry) had counted. Ledger/equity/halts still exclude it.
+    return {"assets": assets, "total": total, "test_total": test,
+            "strategy_equivalent_total": total + test}

@@ -61,6 +61,9 @@ TEST_TRADE_LIMIT = 1
 # controlled activity existed to judge the strategy by.
 FULL_SIZE_SCORE = 75            # score >= this: full size; 65..74: half size
 SHADOW_MIN_SCORE = 55           # near-miss shadow tracking floor
+SHADOW_MAX_GATES = 3            # shadow-log up to 3 failed gates (incl. REGIME)
+RUNS_EXPECTED_PER_DAY = 48      # one cycle slot every CYCLE_MINUTES
+RUNS_ALERT_BELOW_PER_DAY = 12   # wake-up collapse alert threshold (24h)
 EXPLORE_IDLE_HOURS = 72         # no entry for this long => exploration armed
 EXPLORE_MIN_SCORE = 55          # still needs regime/EMA/ATR/sentiment gates
 EXPLORE_SIZE_FACTOR = 0.25      # quarter of the normal risk-based size

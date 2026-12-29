@@ -121,11 +121,13 @@ def _candidate(asset: str, f: scoring.Features, sent: NetSentiment,
 
 
 def _near_miss(c: _Candidate) -> bool:
-    """Close enough to learn from: decent score, at most two gates short,
-    and never against the daily regime or outside the ATR band."""
-    return (c.score >= config.SHADOW_MIN_SCORE and len(c.missing) <= 2
-            and "REGIME" not in c.missing_codes
-            and "ATR_BAND" not in c.missing_codes)
+    """Close enough to learn from (shadow only, never a real entry):
+    decent score and at most SHADOW_MAX_GATES gates short. REGIME/ATR
+    failures are shadow-tracked too since 2026-12-29 — otherwise a quiet
+    week produces zero evidence about whether those gates are too strict.
+    Exploration is separately restricted to waivable gates only."""
+    return (c.score >= config.SHADOW_MIN_SCORE
+            and len(c.missing) <= config.SHADOW_MAX_GATES)
 
 
 def _manage(snap: Snapshot, pos: risk.Position, sent: NetSentiment,
@@ -277,7 +279,9 @@ def _enter(c: _Candidate, snap: Snapshot, sent: NetSentiment, news: NewsBatch,
         and c.score >= config.EXPLORE_MIN_SCORE
         and activity.idle_hours >= config.EXPLORE_IDLE_HOURS
         and activity.explored_today < config.EXPLORE_MAX_PER_DAY
-        and not state.positions          # clean read: nothing else open
+        # Clean read: no STRATEGY position open. The one legacy TEST
+        # position no longer blocks exploration (caps still count it).
+        and not any(not p.is_test_trade for p in state.positions)
         and news.known and news.event_risk != "high")
     if c.missing and not explore:
         codes = ",".join(c.missing_codes)
@@ -306,11 +310,14 @@ def _enter(c: _Candidate, snap: Snapshot, sent: NetSentiment, news: NewsBatch,
     codes += [v for v in sizing.veto_codes
               if not (v == "EXPOSURE_CAP" and "POSITION_CAP" in codes)]
     if codes:
+        # Shadow-track vetoed would-be entries too: caps/news blocks are
+        # exactly the missed-opportunity evidence the briefing needs.
         return Outcome(_decision(
             snap, sent, "VETO", f"{side} {c.trigger} blocked: {', '.join(codes)}",
             veto_codes=codes, next_trigger="when blocking condition clears",
-            **levels), score=c.score, gate_codes=c.missing_codes,
-            near_miss=near)
+            **levels), score=c.score,
+            gate_codes=c.missing_codes + tuple(codes),
+            near_miss=near, shadow=near or not c.missing)
 
     levels["levels_are_hypothetical"] = False
     if explore:

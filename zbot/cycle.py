@@ -101,7 +101,9 @@ def _evaluate(snapshots, news, sentiments, forecasts, state, now, activity=None)
 def _activity(conn, now: datetime) -> strategy.ActivityState:
     """Idle time since the last entry (or the first cycle, if none ever)
     and today's exploration count, for the exploration floor."""
-    row = conn.execute("SELECT MAX(opened_at) FROM positions").fetchone()
+    # TEST entries don't reset the exploration idle clock.
+    row = conn.execute("SELECT MAX(opened_at) FROM positions "
+                       "WHERE is_test_trade = 0").fetchone()
     stamp = row[0] if row else None
     if not stamp:
         row = conn.execute("SELECT MIN(started_at) FROM cycles").fetchone()
@@ -297,6 +299,7 @@ def run_cycle(settings: config.Settings, now: datetime | None = None,
 
         _notify_trades(path, now, send)
         health.check_failures(path, send)
+        health.check_run_rate(path, now, send)
     return error is None
 
 

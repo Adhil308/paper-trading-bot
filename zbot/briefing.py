@@ -71,7 +71,9 @@ def compose(conn, now: datetime, since: datetime,
     lines += status_lines(conn, now)
 
     lines += ["", f"Strategy P&L total: ${summary['total']:+.2f} "
-                  f"(TEST, excluded: ${summary['test_total']:+.2f})"]
+                  f"(TEST, excluded: ${summary['test_total']:+.2f}; "
+                  f"strategy-equivalent incl. TEST: "
+                  f"${summary.get('strategy_equivalent_total', summary['total']):+.2f})"]
     lines += [f"{a}: ${totals[a]:+.2f} ({v['trades']} closed)"
               for a, v in summary["assets"].items()]
     change = {a: totals[a] - (baseline or {}).get(a, 0.0) for a in totals}
@@ -83,21 +85,35 @@ def compose(conn, now: datetime, since: datetime,
     else:
         lines.append(f"Best/worst {label}: no P&L change")
 
+    stats = health.run_stats(conn, now)
+    warn = (" WARNING: wake-ups dropped"
+            if stats["ok"] < config.RUNS_ALERT_BELOW_PER_DAY else "")
+    lines += ["", f"Runs (last 24h): {stats['ok']} OK cycles "
+                  f"(expected ~{config.RUNS_EXPECTED_PER_DAY}), largest gap "
+                  f"{stats['largest_gap_min']} min{warn}"]
+
     lines += ["", "Decisions (last 24h):"]
     stamp = since.strftime(risk.FMT)
+    has_score = conn.execute(
+        "SELECT 1 FROM pragma_table_info('decisions') WHERE name = 'score'"
+    ).fetchone()
     for asset in config.ASSETS:
         rows = conn.execute(
-            "SELECT action, reason, next_trigger FROM decisions WHERE asset = ? "
+            "SELECT action, reason, next_trigger, net_sentiment"
+            + (", score" if has_score else ", NULL")
+            + " FROM decisions WHERE asset = ? "
             "AND created_at >= ? ORDER BY id", (asset, stamp)).fetchall()
         if not rows:
             lines.append(f"{asset}: none")
             continue
         seen: dict[str, int] = {}
-        for action, reason, _ in rows:
+        for action, reason, *_ in rows:
             if action in ("BUY", "SELL", "VETO"):
                 key = f"{action}: {reason}"
                 seen[key] = seen.pop(key, 0) + 1     # keep most recent last
-        lines.append(f"{asset} ({len(rows)} checks), latest "
+        score = f"{rows[-1][4]:.0f}" if rows[-1][4] is not None else "-"
+        lines.append(f"{asset} ({len(rows)} checks, score {score}, "
+                     f"sentiment {rows[-1][3]:+.2f}), latest "
                      f"{rows[-1][0]}: {rows[-1][1]}")
         lines += [f"  {key} x{n}" for key, n in list(seen.items())[-4:]]
         lines.append(f"  next: {rows[-1][2] or '-'}")
@@ -145,6 +161,16 @@ def compose(conn, now: datetime, since: datetime,
         lines.append(
             f"Shadow near-misses: {open_n} open, {closed[0]} closed "
             f"(avg {closed[1]:+.2f}R)")
+        shadow_gates: dict[str, int] = {}
+        for (codes,) in conn.execute(
+                "SELECT gate_codes FROM shadow_trades WHERE gate_codes != ''"):
+            for code in codes.split(","):
+                if code:
+                    shadow_gates[code] = shadow_gates.get(code, 0) + 1
+        if shadow_gates:
+            top = sorted(shadow_gates.items(), key=lambda kv: -kv[1])[:4]
+            lines.append("Shadow blocked by: "
+                         + ", ".join(f"{c} x{n}" for c, n in top))
 
     lines += ["", f"Forecast vs actual (cone weight "
                   f"{source_weight(conn, SOURCE, persist=False):g}):"]

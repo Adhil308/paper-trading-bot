@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable
 
 import requests
@@ -89,6 +89,45 @@ def check_overdue(db_path: str, now: datetime, send: Sender | None) -> None:
         notify(db_path, f"alert:overdue:{last.isoformat()}", "ALERT",
                f"PAPER zbot: no successful cycle for {minutes} min "
                f"(last {last:%Y-%m-%d %H:%M} UTC)", send)
+
+
+def run_stats(conn, now: datetime, hours: int = 24) -> dict:
+    """OK cycles in the window, largest gap between them (incl. the tail
+    gap to `now`), and when the bot first ever cycled. Wake-up evidence:
+    GitHub cron silently dropped to 2-4 runs/day on 2026-12-28/29."""
+    since = (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    stamps = [datetime.fromisoformat(r[0].replace("Z", "+00:00"))
+              for r in conn.execute(
+                  "SELECT finished_at FROM cycles WHERE status = 'OK' "
+                  "AND finished_at >= ? ORDER BY finished_at", (since,))]
+    gaps = [(b - a).total_seconds() / 60
+            for a, b in zip(stamps, stamps[1:])]
+    if stamps:
+        gaps.append((now - stamps[-1]).total_seconds() / 60)
+    first = conn.execute("SELECT MIN(started_at) FROM cycles").fetchone()[0]
+    return {"ok": len(stamps),
+            "largest_gap_min": int(max(gaps)) if gaps else None,
+            "first_cycle": (datetime.fromisoformat(
+                first.replace("Z", "+00:00")) if first else None)}
+
+
+def check_run_rate(db_path: str, now: datetime, send: Sender | None) -> None:
+    """Alert once per UTC day if wake-ups collapsed below the floor.
+    Only once the bot has a full day of history, so day one stays quiet."""
+    conn = db.connect(db_path, readonly=True)
+    try:
+        stats = run_stats(conn, now)
+    finally:
+        conn.close()
+    first = stats["first_cycle"]
+    if first is None or now - first < timedelta(hours=24):
+        return
+    if stats["ok"] < config.RUNS_ALERT_BELOW_PER_DAY:
+        notify(db_path, f"alert:runrate:{now:%Y-%m-%d}", "ALERT",
+               f"PAPER zbot: only {stats['ok']} successful cycles in 24h "
+               f"(expected ~{config.RUNS_EXPECTED_PER_DAY}, largest gap "
+               f"{stats['largest_gap_min']} min) - wake-ups are being "
+               f"dropped", send)
 
 
 def check_failures(db_path: str, send: Sender | None) -> None:
