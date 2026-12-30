@@ -22,24 +22,23 @@ jobs:
   run:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 360
     env:
       ZBOT_MODE: paper
+      PAPER_MODE: "1"
+      CYCLE_MINUTES: "30"
       ZBOT_DB_PATH: data/zbot.db
       ZBOT_TZ: Asia/Dubai
       PYTHONUNBUFFERED: "1"
     steps:
       - uses: actions/checkout@v5
-
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
-
       - name: Install
         id: deps
         run: pip install -r requirements.txt
-
       - name: Restore state
         id: restore
         env:
@@ -63,49 +62,123 @@ jobs:
           else
             echo "::error::No state (git exit $rc). First run: tick init_state."; exit 1
           fi
-
-      - name: Telegram commands
+      # Internal loop: state is restored once above, then the existing
+      # Telegram/Cycle/Forecast/Briefing/Rotation commands run every
+      # 15 minutes (aligned to :07/:22/:37/:52 UTC, as the cron was),
+      # checkpointing the encrypted state after every iteration, until
+      # ~350 minutes have elapsed. Scheduled runs that fire meanwhile
+      # queue behind this one via the bot-state concurrency group and
+      # start the next loop when this one ends. Module gates inside the
+      # Python code are unchanged. Each command keeps its original
+      # timeout and only receives the secrets its original step had
+      # (the others are stripped with env -u); secrets are never printed.
+      - name: Loop (15-minute iterations for up to ~350 minutes)
         if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
-        timeout-minutes: 3
+        timeout-minutes: 354
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python -m zbot.telegram_bot
-
-      - name: Cycle
-        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
-        timeout-minutes: 6
-        env:
+          KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-        run: python -m zbot.cycle
+        run: |
+          set -uo pipefail
+          # No set -e: one failed module must not kill the loop or skip
+          # the state checkpoint; failures are logged as warnings and
+          # the next iteration still runs on schedule.
+          deadline=$(( $(date +%s) + 350 * 60 ))
+          # Worst case for one iteration: 3+6+3+3+3 min of module
+          # timeouts plus ~2 min to encrypt/checkpoint/push state.
+          reserve=$((20 * 60))
+          failures=0
+          iteration=0
 
-      - name: Forecast
-        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
-        timeout-minutes: 3
-        run: python -m zbot.forecast
+          save_state() {
+            [ -f data/zbot.db ] || return 0
+            python - <<'PY' || return 1
+          import sqlite3
+          conn = sqlite3.connect("data/zbot.db")
+          conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+          assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+          conn.close()
+          PY
+            printf '%s' "$KEY" | gpg --batch --quiet --yes --pinentry-mode loopback \
+              --passphrase-fd 0 --symmetric --cipher-algo AES256 \
+              -o "$RUNNER_TEMP/zbot.db.gpg" data/zbot.db || return 1
+            # One parentless commit: current state plus the previous one as backup.
+            export GIT_INDEX_FILE="$RUNNER_TEMP/state.index"
+            add() {
+              git update-index --add --cacheinfo "100644,$(git hash-object -w "$1"),$2"
+            }
+            add "$RUNNER_TEMP/zbot.db.gpg" zbot.db.gpg || return 1
+            if [ -f "$RUNNER_TEMP/previous.gpg" ]; then
+              add "$RUNNER_TEMP/previous.gpg" zbot.db.prev.gpg || return 1
+            fi
+            commit=$(git -c user.name=zbot -c user.email=zbot@users.noreply.github.com \
+              commit-tree "$(git write-tree)" -m "state $(date -u +%FT%TZ)") || return 1
+            for attempt in 1 2 3; do
+              if git push --force origin "$commit:refs/heads/state"; then
+                # This checkpoint becomes the backup for the next save
+                # (including the final backstop step, same runner temp).
+                cp "$RUNNER_TEMP/zbot.db.gpg" "$RUNNER_TEMP/previous.gpg" || true
+                return 0
+              fi
+              sleep $((attempt * 10))
+            done
+            echo "::error::state push failed"
+            return 1
+          }
 
-      - name: Briefing
-        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
-        timeout-minutes: 3
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python -m zbot.briefing
+          run_module() {
+            name="$1"; limit="$2"; shift 2
+            echo "::group::$name (iteration $iteration, $(date -u +%FT%TZ))"
+            timeout --signal=TERM --kill-after=10s "${limit}s" "$@"
+            rc=$?
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then
+              echo "::warning::$name exited with code $rc; continuing loop"
+              failures=$((failures + 1))
+            fi
+            return 0
+          }
 
-      - name: Rotation
-        if: ${{ !cancelled() && steps.restore.outcome == 'success' }}
-        timeout-minutes: 3
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          TWELVEDATA_API_KEY: ${{ secrets.TWELVEDATA_API_KEY }}
-        run: python -m zbot.rotation
-
-      - name: Save state
+          while :; do
+            now=$(date +%s)
+            if [ $((now + reserve)) -gt "$deadline" ]; then
+              echo "Less than $((reserve / 60)) min before the ~350 min deadline; not starting another iteration."
+              break
+            fi
+            iteration=$((iteration + 1))
+            echo "=== Iteration $iteration at $(date -u +%FT%TZ) ==="
+            run_module "Telegram commands" 180 env -u KEY -u TWELVEDATA_API_KEY -u GROQ_API_KEY -u OPENROUTER_API_KEY python -m zbot.telegram_bot
+            run_module "Cycle" 360 env -u KEY python -m zbot.cycle
+            run_module "Forecast" 180 env -u KEY -u TELEGRAM_BOT_TOKEN -u TELEGRAM_CHAT_ID -u TWELVEDATA_API_KEY -u GROQ_API_KEY -u OPENROUTER_API_KEY python -m zbot.forecast
+            run_module "Briefing" 180 env -u KEY -u TWELVEDATA_API_KEY -u GROQ_API_KEY -u OPENROUTER_API_KEY python -m zbot.briefing
+            run_module "Rotation" 180 env -u KEY -u GROQ_API_KEY -u OPENROUTER_API_KEY python -m zbot.rotation
+            echo "::group::Save state (iteration $iteration)"
+            if save_state; then
+              echo "State checkpoint saved for iteration $iteration."
+            else
+              echo "::warning::State save failed for iteration $iteration; will retry next iteration and in the final backstop"
+              failures=$((failures + 1))
+            fi
+            echo "::endgroup::"
+            now=$(date +%s)
+            # Next :07/:22/:37/:52 UTC boundary (420s offset, 900s period).
+            next=$(( ((now - 420) / 900 + 1) * 900 + 420 ))
+            if [ $((next + reserve)) -gt "$deadline" ]; then
+              echo "Next 15 min boundary leaves too little time before the deadline; stopping loop."
+              break
+            fi
+            wait_s=$((next - now))
+            if [ "$wait_s" -gt 0 ]; then
+              echo "Sleeping ${wait_s}s until $(date -u -d "@$next" +%FT%TZ)"
+              sleep "$wait_s"
+            fi
+          done
+          echo "Loop finished after $iteration iteration(s); $failures module/save failure(s) were logged as warnings."
+      - name: Save state (final backstop)
         if: ${{ always() && steps.restore.outcome == 'success' }}
         env:
           KEY: ${{ secrets.STATE_ENCRYPTION_KEY }}
@@ -138,7 +211,6 @@ jobs:
             sleep $((attempt * 10))
           done
           echo "::error::state push failed"; exit 1
-
       - name: Keepalive
         if: ${{ always() && github.event_name == 'schedule' }}
         continue-on-error: true
