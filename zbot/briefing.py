@@ -115,6 +115,27 @@ def compose(conn, now: datetime, since: datetime,
         lines.append(f"{asset} ({len(rows)} checks, score {score}, "
                      f"sentiment {rows[-1][3]:+.2f}), latest "
                      f"{rows[-1][0]}: {rows[-1][1]}")
+        # Missed-opportunity audit: latest score alone hides how close the
+        # asset came during the window. Show the best score seen and the
+        # fewest gates failed, so "did we skip a real setup?" is answerable
+        # from the briefing itself.
+        scored = [r[4] for r in rows if r[4] is not None]
+        gate_counts = []
+        for action, reason, *_ in rows:
+            if action == "HOLD" and reason.startswith("No ") \
+                    and " entry [" in reason:
+                codes = reason.split("[", 1)[1].split("]", 1)[0]
+                gate_counts.append((len([c for c in codes.split(",") if c]),
+                                    codes))
+        if scored or gate_counts:
+            audit = []
+            if scored:
+                audit.append(f"best score {max(scored):.0f}/"
+                             f"{config.MIN_OPPORTUNITY_SCORE}")
+            if gate_counts:
+                fewest, codes = min(gate_counts)
+                audit.append(f"fewest gates failed {fewest} [{codes}]")
+            lines.append("  closest today: " + ", ".join(audit))
         lines += [f"  {key} x{n}" for key, n in list(seen.items())[-4:]]
         lines.append(f"  next: {rows[-1][2] or '-'}")
 
@@ -171,6 +192,19 @@ def compose(conn, now: datetime, since: datetime,
             top = sorted(shadow_gates.items(), key=lambda kv: -kv[1])[:4]
             lines.append("Shadow blocked by: "
                          + ", ".join(f"{c} x{n}" for c, n in top))
+        # Name the shadow trades: an aggregate count cannot show which
+        # skipped setup is being tracked or what it would have done.
+        for asset, side, entry, score, codes in conn.execute(
+                "SELECT asset, side, entry_price, score, gate_codes "
+                "FROM shadow_trades WHERE status = 'OPEN' ORDER BY asset"):
+            lines.append(f"  shadow open: {side} {asset} @ {entry:.5g} "
+                         f"score {score:.0f} blocked [{codes}]")
+        for asset, side, r_mult, codes in conn.execute(
+                "SELECT asset, side, r_multiple, gate_codes "
+                "FROM shadow_trades WHERE status = 'CLOSED' "
+                "AND closed_at >= ? ORDER BY closed_at", (stamp,)):
+            lines.append(f"  shadow closed 24h: {side} {asset} "
+                         f"{r_mult:+.2f}R blocked [{codes}]")
 
     lines += ["", f"Forecast vs actual (cone weight "
                   f"{source_weight(conn, SOURCE, persist=False):g}):"]
