@@ -120,6 +120,33 @@ class ScoreStorageAndBriefing(unittest.TestCase):
         self.assertIn("WARNING: wake-ups dropped", text)
         self.assertIn("BTC (1 checks, score 60, sentiment -0.35)", text)
         self.assertIn("strategy-equivalent incl. TEST", text)
+        # Missed-opportunity audit: closest approach + named shadows.
+        self.assertIn("closest today: best score 60/65, "
+                      "fewest gates failed 1 [REGIME]", text)
+
+    def test_briefing_names_shadow_trades(self):
+        db.migrate(self.path)
+        stamp = NOW.strftime(risk.FMT)
+        with db.writer(self.path) as conn:
+            conn.execute(
+                "INSERT INTO shadow_trades (asset, side, opened_at,"
+                " entry_price, stop_loss, take_profit, score, gate_codes,"
+                " status) VALUES ('EURUSD', 'SHORT', ?, 1.054, 1.058,"
+                " 1.048, 58, 'NO_TRIGGER,SCORE_BELOW_THRESHOLD', 'OPEN')",
+                (stamp,))
+            conn.execute(
+                "INSERT INTO shadow_trades (asset, side, opened_at,"
+                " entry_price, stop_loss, take_profit, score, gate_codes,"
+                " status, closed_at, exit_price, r_multiple) VALUES"
+                " ('BTC', 'LONG', ?, 49000, 48000, 50500, 57, 'REGIME',"
+                " 'CLOSED', ?, 48500, -0.5)", (stamp, stamp))
+            lines = briefing.compose(conn, NOW, NOW - timedelta(hours=24),
+                                     None)
+        text = "\n".join(lines)
+        self.assertIn("shadow open: SHORT EURUSD @ 1.054 score 58 "
+                      "blocked [NO_TRIGGER,SCORE_BELOW_THRESHOLD]", text)
+        self.assertIn("shadow closed 24h: LONG BTC -0.50R "
+                      "blocked [REGIME]", text)
 
 
 if __name__ == "__main__":
